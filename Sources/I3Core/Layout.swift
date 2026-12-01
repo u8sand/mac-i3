@@ -33,6 +33,17 @@ public struct LayoutResult {
     public var focusedWindow: WindowID?
 }
 
+extension Rect {
+    /// Whether a window with this frame, meant to be parked past the screens' corner, is in view on a display after
+    /// all. A parked window keeps a sliver on screen (macOS insists on it, and how much varies by app and by how far it
+    /// clamps each axis), so only an overlap that is sizeable both ways counts.
+    public func isInView(on displays: [Rect], sliver: Double = 100) -> Bool {
+        displays.contains { d in
+            min(maxX, d.maxX) - max(x, d.x) > sliver && min(maxY, d.maxY) - max(y, d.y) > sliver
+        }
+    }
+}
+
 extension Tree {
     /// Compute frames for the whole tree. Also stores each container's rect for resize maths.
     public func computeLayout() -> LayoutResult {

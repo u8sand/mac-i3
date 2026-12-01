@@ -448,3 +448,17 @@ func frames(_ t: Tree) -> [WindowID: Rect] { t.computeLayout().frames }
         #expect(t.computeLayout().frames[2] != nil)
     }
 }
+
+@Suite struct ParkedWindows {
+    let displays = [Rect(0, 0, 1800, 1169), Rect(1800, 0, 1920, 1080)]
+
+    @Test func aSliverAtTheCornerIsStillParked() {
+        #expect(!Rect(3719, 1048, 817, 593).isInView(on: displays))
+        #expect(!Rect(3719, 0, 973, 1080).isInView(on: displays))      // y clamped to the top by macOS: 1px wide
+    }
+
+    @Test func aWindowPulledBackOntoADisplayIsInView() {
+        #expect(Rect(0, 61, 1800, 1108).isInView(on: displays))
+        #expect(Rect(3500, 900, 817, 593).isInView(on: displays))
+    }
+}

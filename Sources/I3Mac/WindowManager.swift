@@ -46,6 +46,9 @@ public final class WindowManager {
     /// Displays currently showing an app's macOS-fullscreen Space. Nothing on them is moved or raised meanwhile (doing
     /// so pulls the user out of the fullscreen Space), and their bars are hidden.
     var fullscreenOutputs = Set<String>()
+    /// For `reparkStrayHidden`: when it last looked, and which hidden windows were in view then.
+    var lastHiddenCheck = Date.distantPast
+    var hiddenInView = Set<WindowID>()
     /// The screen can't be trusted to show windows: the system or its displays are asleep, or the screen is
     /// locked. Every app's window list can come back short then, so no window is removed until it is over.
     var systemAsleep = false, screensAsleep = false, screenLocked = false
@@ -57,6 +60,8 @@ public final class WindowManager {
     var focusPushedAt = Date.distantPast
     /// Set when focus moved (by us or the user); the next layout re-raises the floating windows.
     var floatRaisePending = false
+    /// Until then macOS may still be shuffling windows around after a display change, wake or unlock.
+    var settleUntil = Date.distantPast
     var lastCoveredCheckRaise = Date.distantPast
     /// When the user last ran a command (key binding or `mac-i3 msg`).
     var lastCommandAt = Date.distantPast
@@ -303,8 +308,52 @@ public final class WindowManager {
             sleepGuardUntil = Date().addingTimeInterval(4)
             lastReconcileAt = Date()
             requestReconcile()
+            // A display attached while locked or asleep was laid out behind the lock screen, where windows do not
+            // reliably go where they are put (and macOS moves them again on unlock).
+            settle()
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.bar?.verifyPresence() }
         }
+    }
+
+    /// Displays just changed, or the screen came back: for a few seconds, put back whatever macOS moves.
+    func settle() {
+        settleUntil = Date().addingTimeInterval(6)
+        for delay in [0.7, 2.5, 5.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.placeStrayWindows() }
+        }
+    }
+
+    /// Place again every window that is not where the layout last put it (and only those). `applied` and `parked`
+    /// record what was asked for, which is not always what happened.
+    func placeStrayWindows() {
+        guard !quiet, NSEvent.pressedMouseButtons == 0 else { return }
+        retries.removeAll()
+        var strays: [WindowID] = []
+        for (id, want) in applied {
+            guard !nativeFullscreen.contains(id), let w = wins[id], let actual = AX.frame(w.element) else { continue }
+            // As in `verifyFrames`: a tiled app that snaps to its own sizes is close enough.
+            if tree.find(id)?.isFloating == true {
+                // Floats move themselves (popups) and get dragged: only one that macOS left on another display is astray.
+                let there = tree.outputAt(x: actual.midX, y: actual.midY), here = tree.outputAt(x: want.midX, y: want.midY)
+                guard there !== here, lastMouseActivity < settleUntil.addingTimeInterval(-6) else { continue }
+                applied[id] = nil
+                strays.append(id)
+                continue
+            }
+            let off = abs(actual.x - want.x) > 3 || abs(actual.y - want.y) > 3 || abs(actual.w - want.w) > 40 || abs(actual.h - want.h) > 40
+            guard off else { continue }
+            applied[id] = nil
+            strays.append(id)
+        }
+        let screens = Displays.fullFrames()
+        for id in parked {
+            guard let w = wins[id], AX.frame(w.element)?.isInView(on: screens) == true else { continue }
+            parked.remove(id)
+            strays.append(id)
+        }
+        guard !strays.isEmpty else { return }
+        AppInfo.note("placing \(strays.count) window(s) again after a display change or unlock")
+        applyLayout()
     }
 
     // MARK: - Layout persistence
@@ -800,10 +849,12 @@ public final class WindowManager {
             changed = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
                 guard let self else { return }
-                self.applied.removeAll()
+                // Not floats: one that opened meanwhile must not be pushed back to where it first showed up.
+                self.applied = self.applied.filter { self.tree.find($0.key)?.isFloating == true }
                 self.parked.removeAll()
                 self.applyLayout()
             }
+            settle()
             // The status item is anchored to a particular screen's menu bar; give macOS a moment to finish
             // laying that out after the reconfiguration before checking whether ours survived it.
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.bar?.verifyPresence() }
@@ -879,6 +930,7 @@ public final class WindowManager {
         // A window the tree dropped that has turned up again goes back where it was, rather than being tiled in
         // fresh on whatever workspace happens to be focused (none of the "gone" signals above is infallible).
         let stillUnknown = found.filter { tree.find($0.id) == nil }
+        let justAppeared = Set(stillUnknown.map { $0.id })
         if !stillUnknown.isEmpty, !recovery.isEmpty {
             let n = recoverReturning(stillUnknown)
             if n > 0 {
@@ -899,14 +951,18 @@ public final class WindowManager {
             if con.title != f.title { con.title = f.title; changed = true }
             // A floating window moved by the user keeps its new frame.
             // Not while it sits on a display showing a fullscreen Space (e.g. Zoom's own panels over its fullscreen meeting).
-            // A float we never placed (just appeared, came back, or the displays changed) is where its app put it: take
-            // that as its frame instead of pushing the one recorded when it first showed up. Apps often create a popup
-            // and only then position it, and moving it back made it flicker in the top-left corner.
-            if con.isFloating, applied[f.id] == nil, !parked.contains(f.id), let actual = f.frame, !onFullscreenOutput(actual) {
+            // A float we never placed (just appeared, came back, left a fullscreen Space) is where its app put it: take
+            // that as its frame instead of pushing one at it. Apps often create a popup and only then position it, and
+            // moving it back made it flicker in the top-left corner. Not one on a hidden workspace (it may be at the
+            // park point, which is nobody's choice of a frame), nor one that macOS is moving after a display change.
+            if con.isFloating, applied[f.id] == nil, !parked.contains(f.id), let actual = f.frame, !onFullscreenOutput(actual),
+               justAppeared.contains(f.id) || Date() > settleUntil,
+               let ws = con.workspace, let out = ws.output, tree.currentWorkspace(of: out) === ws {
                 if con.rect != actual { tree.floatingFrameChanged(f.id, actual) }
                 applied[f.id] = actual
             }
-            if con.isFloating, let actual = f.frame, let want = applied[f.id], !nearlyEqual(actual, want, 4), !parked.contains(f.id),
+            // Nor right after a display change or unlock, when it is macOS that moves windows about.
+            if con.isFloating, Date() > settleUntil, !quiet, let actual = f.frame, let want = applied[f.id], !nearlyEqual(actual, want, 4), !parked.contains(f.id),
                !onFullscreenOutput(actual) {
                 tree.floatingFrameChanged(f.id, actual)
                 applied[f.id] = actual
@@ -1031,6 +1087,7 @@ public final class WindowManager {
             AX.setPosition(w.element, x: pp.x, y: pp.y)
             parked.insert(id)
             applied[id] = nil
+            retries[id] = 0
         }
         for (id, r) in res.frames {
             guard let w = wins[id], !nativeFullscreen.contains(id), !onFullscreenOutput(r) else { continue }
@@ -1213,6 +1270,37 @@ public final class WindowManager {
                 AX.setFrame(w.element, want)
             }
         }
+        reparkStrayHidden()
+    }
+
+    /// Hidden tiled windows that are in view all the same (the app did not answer when it was parked, or macOS pulled
+    /// it back onto a display) would otherwise stay there until their workspace is visited. Floats are left to their
+    /// apps, which may show them on purpose. Positions come from the window server: asking every hidden window's app
+    /// would hold everything up whenever one is busy. Windows pass through the display while a fullscreen Space opens
+    /// or closes, so one has to be in view on two checks in a row, with no fullscreen Space up.
+    func reparkStrayHidden() {
+        let now = Date()
+        guard now.timeIntervalSince(lastHiddenCheck) > 2 else { return }
+        lastHiddenCheck = now
+        guard fullscreenOutputs.isEmpty, !parked.isEmpty else { hiddenInView = []; return }
+        let screens = Displays.fullFrames(), pp = parkPoint
+        let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        var seen = Set<WindowID>()
+        for d in info {
+            guard let n = d[kCGWindowNumber as String] as? Int, let b = d[kCGWindowBounds as String] as? NSDictionary,
+                  let r = CGRect(dictionaryRepresentation: b) else { continue }
+            let id = WindowID(n)
+            guard parked.contains(id), !nativeFullscreen.contains(id), tree.find(id)?.isFloating == false,
+                  Rect(r.minX, r.minY, r.width, r.height).isInView(on: screens) else { continue }
+            seen.insert(id)
+        }
+        for id in seen.intersection(hiddenInView) {
+            guard let w = wins[id], (retries[id] ?? 0) < 3, AX.bool(w.element, "AXFullScreen") != true else { continue }
+            retries[id, default: 0] += 1
+            log("hidden window \(id) is in view; parking it again")
+            AX.setPosition(w.element, x: pp.x, y: pp.y)
+        }
+        hiddenInView = seen
     }
 
     // MARK: - Recovering windows
